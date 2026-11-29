@@ -10,10 +10,10 @@ Lightweight, **0 MB idle** Linux maintenance utilities for **Fedora / Wayland** 
 - Prompts you via a centered Quickshell popup (`Y`/`N`) to reboot into the newly installed kernel, then asks after reboot to set it as default (`grubby`) and remove old kernels (`dnf remove`).
 - Never removes the running kernel (`uname -r`) or `rescue` entries.
 
-### 2. `disk-pulse` — Battery-Friendly Disk & Cache Guard
+### 2. `disk-pulse` — Battery-Friendly Disk, Junk & Orphan Guard
 - Runs on **AC & DC** once every 24h (`Nice=19`, `IOSchedulingClass=idle`, `CPUSchedulingPolicy=batch`).
-- Triggers a centered Quickshell popup **only** when reclaimable cache exceeds **2 GB** or `/` free space drops below **15%**.
-- Strict allowlist (`dnf`, `journalctl >3d`, `thumbnails >7d`, `pip/npm >7d`, `Trash >7d`, `flatpak --unused`) with per-category checkboxes and a **3-day snooze** (`N` / `Esc`).
+- Triggers a centered Quickshell popup **only** when reclaimable space exceeds **1 GB**, `/` free space drops below **15%**, or unneeded orphan RPM packages exist.
+- Strict allowlist (**browser caches** keeping logins/bookmarks, `dnf` system + user cache, **dev caches** `pip`/`npm`/`node-gyp`/`uv`/`yarn`/`pnpm`/`go-build`, `journalctl >3d`, **system junk** coredumps + `/var/tmp >7d`, `thumbnails >7d`, `Trash >1d`, `flatpak --unused`, and **orphan RPM packages**) with per-category checkboxes and a **3-day snooze** (`N` / `Esc`).
 
 ## Privacy & Security Model
 - **Zero network calls, zero telemetry.**

@@ -6,24 +6,23 @@ ROOT_HELPER="/usr/local/bin/disk-pulse-root"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/disk-pulse"
 SNOOZE_FILE="${STATE_DIR}/snooze_until"
 
-THRESHOLD_MB=2048      # Trigger popup if reclaimable >= 2048 MB
+THRESHOLD_MB=1024      # Trigger popup if reclaimable >= 1024 MB (1 GB)
 LOW_FREE_PCT=15        # Or if / free space < 15%
 CRITICAL_FREE_PCT=10   # Bypass snooze if / free space < 10%
 SNOOZE_DAYS=3
 
-# Fast size in MB for a directory (returns 0 if missing)
 dir_mb() {
     local path="$1"
     [[ -d "$path" ]] || { echo 0; return 0; }
     du -sm "$path" 2>/dev/null | awk '{s=int($1)} END {print s+0}'
 }
 
-# Age-filtered size in MB (files older than 7 days)
 aged_dir_mb() {
     local path="$1"
+    local days="${2:-7}"
     [[ -d "$path" ]] || { echo 0; return 0; }
     local kb
-    kb=$(find "$path" -type f -mtime +7 -printf '%k\n' 2>/dev/null | awk '{s+=$1} END {print int(s+0)}')
+    kb=$(find "$path" -type f -mtime +"$days" -printf '%k\n' 2>/dev/null | awk '{s+=$1} END {print int(s+0)}')
     echo $(( kb / 1024 ))
 }
 
@@ -31,7 +30,6 @@ journal_mb() {
     command -v journalctl >/dev/null 2>&1 || { echo 0; return 0; }
     local out
     out=$(journalctl --disk-usage 2>/dev/null || true)
-    # Parse e.g. "Archived and active journals take up 412.0M in the file system."
     echo "$out" | awk '{
         for (i=1; i<=NF; i++) {
             if ($i ~ /^[0-9.]+[KMGT]$/) {
@@ -48,6 +46,11 @@ journal_mb() {
     }'
 }
 
+orphan_count() {
+    command -v dnf >/dev/null 2>&1 || { echo 0; return 0; }
+    dnf repoquery --unneeded -q 2>/dev/null | wc -l | awk '{print int($1+0)}'
+}
+
 root_free_pct() {
     local used_pct
     used_pct=$(df -P / | awk 'NR==2 {gsub(/%/,"",$5); print int($5)}')
@@ -55,21 +58,23 @@ root_free_pct() {
 }
 
 scan_all() {
-    DNF_MB=$(( $(dir_mb /var/cache/libdnf5) + $(dir_mb /var/cache/dnf) ))
+    DNF_MB=$(( $(dir_mb /var/cache/libdnf5) + $(dir_mb /var/cache/dnf) + $(dir_mb "$HOME/.cache/libdnf5") ))
     JOURNAL_MB=$(journal_mb)
-    THUMB_MB=$(aged_dir_mb "$HOME/.cache/thumbnails")
-    DEV_MB=$(( $(aged_dir_mb "$HOME/.cache/pip") + $(aged_dir_mb "$HOME/.npm/_cacache") ))
-    TRASH_MB=$(aged_dir_mb "$HOME/.local/share/Trash/files")
+    BROWSER_MB=$(( $(dir_mb "$HOME/.cache/zen") + $(dir_mb "$HOME/.cache/mozilla") + $(dir_mb "$HOME/.cache/chromium") + $(dir_mb "$HOME/.cache/google-chrome") + $(dir_mb "$HOME/.cache/BraveSoftware") ))
+    THUMB_MB=$(aged_dir_mb "$HOME/.cache/thumbnails" 7)
+    DEV_MB=$(( $(dir_mb "$HOME/.cache/pip") + $(dir_mb "$HOME/.npm/_cacache") + $(dir_mb "$HOME/.cache/node-gyp") + $(dir_mb "$HOME/.cache/uv") + $(dir_mb "$HOME/.cache/yarn") + $(dir_mb "$HOME/.cache/pnpm") + $(dir_mb "$HOME/.cache/go-build") ))
+    TRASH_MB=$(aged_dir_mb "$HOME/.local/share/Trash/files" 1)
+    JUNK_MB=$(( $(dir_mb /var/lib/systemd/coredump) + $(aged_dir_mb /var/tmp 7) ))
+    ORPHAN_CNT=$(orphan_count)
+
     FLATPAK_MB=0
     if command -v flatpak >/dev/null 2>&1; then
-        # Fast check: count unused refs without network
         local unused
         unused=$(flatpak uninstall --unused --noninteractive --assumeno 2>/dev/null | grep -cE '^\s*[0-9]+\.' || true)
-        if (( unused > 0 )); then
-            FLATPAK_MB=$(( unused * 150 ))
-        fi
+        (( unused > 0 )) && FLATPAK_MB=$(( unused * 150 ))
     fi
-    TOTAL_MB=$(( DNF_MB + JOURNAL_MB + THUMB_MB + DEV_MB + TRASH_MB + FLATPAK_MB ))
+
+    TOTAL_MB=$(( DNF_MB + JOURNAL_MB + BROWSER_MB + THUMB_MB + DEV_MB + TRASH_MB + JUNK_MB + FLATPAK_MB ))
     FREE_PCT=$(root_free_pct)
 }
 
@@ -93,12 +98,15 @@ cmd_status() {
     scan_all
     echo "Root (/) free : ${FREE_PCT}% (warn < ${LOW_FREE_PCT}%)"
     echo "Reclaimable   : ${TOTAL_MB} MB (threshold: ${THRESHOLD_MB} MB)"
-    echo "  dnf         : ${DNF_MB} MB"
+    echo "  browser     : ${BROWSER_MB} MB (cache only, keeps logins)"
+    echo "  dnf         : ${DNF_MB} MB (system + user)"
+    echo "  devcache    : ${DEV_MB} MB (pip/npm/node-gyp/uv/go)"
     echo "  journal     : ${JOURNAL_MB} MB"
+    echo "  junk        : ${JUNK_MB} MB (coredumps + /var/tmp >7d)"
     echo "  thumbnails  : ${THUMB_MB} MB (>7d)"
-    echo "  devcache    : ${DEV_MB} MB (>7d)"
-    echo "  trash       : ${TRASH_MB} MB (>7d)"
+    echo "  trash       : ${TRASH_MB} MB (>1d)"
     echo "  flatpak     : ${FLATPAK_MB} MB (est. unused)"
+    echo "  orphans     : ${ORPHAN_CNT} unneeded RPM package(s)"
     if is_snoozed; then
         echo "Snooze        : active"
     else
@@ -113,7 +121,7 @@ cmd_clean() {
             --cats=*) cats="${arg#--cats=}" ;;
         esac
     done
-    [[ -z "$cats" ]] && cats="dnf,journal,thumbnails,devcache,trash,flatpak"
+    [[ -z "$cats" ]] && cats="dnf,journal,browser,thumbnails,devcache,junk,flatpak"
 
     scan_all
     local before_mb="$TOTAL_MB"
@@ -122,18 +130,30 @@ cmd_clean() {
     IFS=',' read -ra list <<< "$cats"
     for c in "${list[@]}"; do
         case "$c" in
-            dnf) root_flags+=("--dnf") ;;
+            dnf)
+                root_flags+=("--dnf")
+                rm -rf "$HOME/.cache/libdnf5"/* 2>/dev/null || true
+                ;;
             journal) root_flags+=("--journal") ;;
+            junk) root_flags+=("--junk") ;;
+            orphans) root_flags+=("--orphans") ;;
+            browser)
+                for b in zen mozilla chromium google-chrome BraveSoftware; do
+                    [[ -d "$HOME/.cache/$b" ]] && rm -rf "$HOME/.cache/$b"/* 2>/dev/null || true
+                done
+                ;;
             thumbnails)
                 [[ -d "$HOME/.cache/thumbnails" ]] && find "$HOME/.cache/thumbnails" -type f -mtime +7 -delete 2>/dev/null || true
                 ;;
             devcache)
-                [[ -d "$HOME/.cache/pip" ]] && find "$HOME/.cache/pip" -type f -mtime +7 -delete 2>/dev/null || true
-                [[ -d "$HOME/.npm/_cacache" ]] && find "$HOME/.npm/_cacache" -type f -mtime +7 -delete 2>/dev/null || true
+                for d in pip node-gyp uv yarn pnpm go-build; do
+                    [[ -d "$HOME/.cache/$d" ]] && rm -rf "$HOME/.cache/$d"/* 2>/dev/null || true
+                done
+                [[ -d "$HOME/.npm/_cacache" ]] && rm -rf "$HOME/.npm/_cacache"/* 2>/dev/null || true
                 ;;
             trash)
-                [[ -d "$HOME/.local/share/Trash/files" ]] && find "$HOME/.local/share/Trash/files" -type f -mtime +7 -delete 2>/dev/null || true
-                [[ -d "$HOME/.local/share/Trash/info" ]] && find "$HOME/.local/share/Trash/info" -type f -mtime +7 -delete 2>/dev/null || true
+                [[ -d "$HOME/.local/share/Trash/files" ]] && find "$HOME/.local/share/Trash/files" -type f -mtime +1 -delete 2>/dev/null || true
+                [[ -d "$HOME/.local/share/Trash/info" ]] && find "$HOME/.local/share/Trash/info" -type f -mtime +1 -delete 2>/dev/null || true
                 ;;
             flatpak)
                 if command -v flatpak >/dev/null 2>&1; then
@@ -169,7 +189,7 @@ cmd_ui() {
         if is_snoozed; then
             return 0
         fi
-        if (( TOTAL_MB < THRESHOLD_MB && FREE_PCT >= LOW_FREE_PCT )); then
+        if (( TOTAL_MB < THRESHOLD_MB && FREE_PCT >= LOW_FREE_PCT && ORPHAN_CNT == 0 )); then
             return 0
         fi
     fi
@@ -177,11 +197,14 @@ cmd_ui() {
     if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]] && command -v quickshell >/dev/null 2>&1 && [[ -f "$POPUP_QML" ]]; then
         DP_FREE_PCT="$FREE_PCT" \
         DP_TOTAL_MB="$TOTAL_MB" \
+        DP_BROWSER_MB="$BROWSER_MB" \
         DP_DNF_MB="$DNF_MB" \
         DP_JOURNAL_MB="$JOURNAL_MB" \
         DP_THUMB_MB="$THUMB_MB" \
         DP_DEV_MB="$DEV_MB" \
         DP_TRASH_MB="$TRASH_MB" \
+        DP_JUNK_MB="$JUNK_MB" \
+        DP_ORPHAN_CNT="$ORPHAN_CNT" \
         DP_FLATPAK_MB="$FLATPAK_MB" \
         quickshell -n -p "$POPUP_QML"
     else
@@ -194,10 +217,10 @@ usage() {
 Usage: disk-pulse <command>
 
 Commands:
-  status            Show / free space and safe reclaimable cache sizes
-  ui [--force]      Show Quickshell popup if over threshold (or --force to preview)
-  clean [--cats=a,b] Clean selected categories (dnf,journal,thumbnails,devcache,trash,flatpak)
-  snooze            Snooze popup for ${SNOOZE_DAYS} days
+  status             Show / free space, caches, junk, and orphan packages
+  ui [--force]       Show Quickshell popup if over threshold (or --force)
+  clean [--cats=...] Clean selected categories (browser,dnf,devcache,journal,junk,thumbnails,trash,flatpak,orphans)
+  snooze             Snooze popup for ${SNOOZE_DAYS} days
 EOF
 }
 
