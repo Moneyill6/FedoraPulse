@@ -7,6 +7,7 @@ URL:            https://github.com/Moneyill6/FedoraPulse
 Source0:        %{url}/archive/refs/heads/main.tar.gz
 BuildArch:      noarch
 
+BuildRequires:  systemd-rpm-macros
 Requires:       bash
 Requires:       dnf
 Requires:       grubby
