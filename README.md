@@ -26,7 +26,7 @@ Lightweight, **0 MB idle** Linux maintenance utilities for **Fedora / Wayland** 
 
 ## Quick Install
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/Moneyill6/FedoraPulse.git
 cd FedoraPulse
 sudo ./install.sh --all
 ```
