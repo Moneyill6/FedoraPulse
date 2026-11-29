@@ -4,7 +4,9 @@ set -euo pipefail
 STATE_DIR="/var/lib/kernel-cleaner"
 STATE_FILE="${STATE_DIR}/pending.env"
 SELF_BIN="/usr/local/bin/kernel-cleaner"
+[[ -x /usr/bin/kernel-cleaner ]] && SELF_BIN="/usr/bin/kernel-cleaner"
 POPUP_QML="/usr/local/share/kernel-cleaner/popup.qml"
+[[ -f /usr/share/kernel-cleaner/popup.qml ]] && POPUP_QML="/usr/share/kernel-cleaner/popup.qml"
 
 # Return installed kernel-core versions sorted oldest -> newest
 get_installed_kernels() {
@@ -213,6 +215,7 @@ cmd_ui() {
 
     if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]] && command -v quickshell >/dev/null 2>&1 && [[ -f "$POPUP_QML" ]]; then
         KC_MODE="$mode" \
+        KC_SELF_BIN="$SELF_BIN" \
         KC_RUNNING="$running" \
         KC_TARGET="$latest" \
         KC_OLD_KERNELS="$old_list" \

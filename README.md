@@ -25,6 +25,16 @@ Lightweight, **0 MB idle** Linux maintenance utilities for **Fedora / Wayland** 
 - **Quickshell** (for Wayland centered popups; falls back to terminal if absent)
 
 ## Quick Install
+
+### Option 1: Fedora Copr (Recommended)
+```bash
+sudo dnf copr enable moneyill6/FedoraPulse
+sudo dnf install fedorapulse
+systemctl --user daemon-reload
+systemctl --user enable --now kernel-cleaner-watch.path kernel-cleaner-watch.service disk-pulse.timer
+```
+
+### Option 2: From GitHub
 ```bash
 git clone https://github.com/Moneyill6/FedoraPulse.git
 cd FedoraPulse

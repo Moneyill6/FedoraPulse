@@ -9,6 +9,7 @@ PanelWindow {
     id: root
 
     readonly property string mode: Quickshell.env("KC_MODE") || "cleanup"
+    readonly property string selfBin: Quickshell.env("KC_SELF_BIN") || "/usr/local/bin/kernel-cleaner"
     readonly property string runningKernel: Quickshell.env("KC_RUNNING") || ""
     readonly property string targetKernel: Quickshell.env("KC_TARGET") || ""
     readonly property string oldKernels: Quickshell.env("KC_OLD_KERNELS") || ""
@@ -40,7 +41,7 @@ PanelWindow {
         id: actionProc
         command: root.mode === "reboot"
             ? ["systemctl", "reboot"]
-            : ["sudo", "/usr/local/bin/kernel-cleaner", "cleanup"]
+            : ["sudo", root.selfBin, "cleanup"]
 
         stderr: StdioCollector {
             onStreamFinished: {

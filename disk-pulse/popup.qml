@@ -8,6 +8,7 @@ import Quickshell.Io
 PanelWindow {
     id: root
 
+    readonly property string selfBin: Quickshell.env("DP_SELF_BIN") || "/usr/local/bin/disk-pulse"
     readonly property int freePct: parseInt(Quickshell.env("DP_FREE_PCT") || "0")
     readonly property int totalMb: parseInt(Quickshell.env("DP_TOTAL_MB") || "0")
     readonly property int browserMb: parseInt(Quickshell.env("DP_BROWSER_MB") || "0")
@@ -66,7 +67,7 @@ PanelWindow {
         busy = true;
         hasError = false;
         statusText = "Cleaning selected items...";
-        cleanProc.command = ["/usr/local/bin/disk-pulse", "clean", "--cats=" + cats];
+        cleanProc.command = [root.selfBin, "clean", "--cats=" + cats];
         cleanProc.running = true;
     }
 
@@ -106,7 +107,7 @@ PanelWindow {
 
     Process {
         id: snoozeProc
-        command: ["/usr/local/bin/disk-pulse", "snooze"]
+        command: [root.selfBin, "snooze"]
         onExited: () => Qt.quit()
     }
 

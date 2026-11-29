@@ -2,7 +2,11 @@
 set -euo pipefail
 
 POPUP_QML="/usr/local/share/disk-pulse/popup.qml"
+[[ -f /usr/share/disk-pulse/popup.qml ]] && POPUP_QML="/usr/share/disk-pulse/popup.qml"
 ROOT_HELPER="/usr/local/bin/disk-pulse-root"
+[[ -x /usr/bin/disk-pulse-root ]] && ROOT_HELPER="/usr/bin/disk-pulse-root"
+SELF_BIN="/usr/local/bin/disk-pulse"
+[[ -x /usr/bin/disk-pulse ]] && SELF_BIN="/usr/bin/disk-pulse"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/disk-pulse"
 SNOOZE_FILE="${STATE_DIR}/snooze_until"
 
@@ -195,6 +199,7 @@ cmd_ui() {
     fi
 
     if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]] && command -v quickshell >/dev/null 2>&1 && [[ -f "$POPUP_QML" ]]; then
+        DP_SELF_BIN="$SELF_BIN" \
         DP_FREE_PCT="$FREE_PCT" \
         DP_TOTAL_MB="$TOTAL_MB" \
         DP_BROWSER_MB="$BROWSER_MB" \
