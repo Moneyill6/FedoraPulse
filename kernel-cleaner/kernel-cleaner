@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE_DIR="/var/lib/kernel-cleaner"
+STATE_FILE="${STATE_DIR}/pending.env"
+SELF_BIN="/usr/local/bin/kernel-cleaner"
+POPUP_QML="/usr/local/share/kernel-cleaner/popup.qml"
+
+# Return installed kernel-core versions sorted oldest -> newest
+get_installed_kernels() {
+    rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null | sort -V
+}
+
+require_root() {
+    if [[ "$EUID" -ne 0 ]]; then
+        exec sudo "$SELF_BIN" "$@"
+    fi
+}
+
+cmd_status() {
+    local running default_kernel
+    running="$(uname -r)"
+    default_kernel="$(grubby --default-kernel 2>/dev/null || echo 'unknown')"
+
+    mapfile -t kernels < <(get_installed_kernels)
+
+    echo "Running kernel : $running"
+    echo "Default kernel : $default_kernel"
+    echo "Installed (${#kernels[@]}):"
+    for k in "${kernels[@]}"; do
+        if [[ "$k" == "$running" ]]; then
+            echo "  * $k (running)"
+        else
+            echo "  - $k"
+        fi
+    done
+
+    if [[ -f "$STATE_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$STATE_FILE"
+        echo "Pending target : ${TARGET_KERNEL:-none}"
+    else
+        echo "Pending target : none"
+    fi
+}
+
+cmd_update() {
+    require_root update "$@"
+
+    echo "[*] Running system update..."
+    dnf upgrade "$@"
+
+    mapfile -t kernels < <(get_installed_kernels)
+    if (( ${#kernels[@]} < 2 )); then
+        echo "[+] Only ${#kernels[@]} kernel installed. Nothing to clean."
+        rm -f "$STATE_FILE"
+        return 0
+    fi
+
+    local running latest vmlinuz
+    running="$(uname -r)"
+    latest="${kernels[-1]}"
+
+    if [[ "$latest" == "$running" ]]; then
+        echo "[+] Multiple kernels installed (${#kernels[@]}), and you are already on the latest ($running)."
+        mkdir -p "$STATE_DIR"
+        printf 'TARGET_KERNEL=%q\n' "$latest" > "$STATE_FILE"
+        chmod 0644 "$STATE_FILE"
+        read -r -p "Clean up old kernel(s) now? [y/N]: " ans
+        if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+            cmd_cleanup
+        fi
+        return 0
+    fi
+
+    vmlinuz="/boot/vmlinuz-${latest}"
+    if [[ ! -f "$vmlinuz" ]]; then
+        echo "[!] Expected kernel image not found: $vmlinuz" >&2
+        exit 1
+    fi
+
+    echo "[*] Setting new kernel as default: $latest"
+    grubby --set-default="$vmlinuz"
+
+    mkdir -p "$STATE_DIR"
+    printf 'TARGET_KERNEL=%q\n' "$latest" > "$STATE_FILE"
+    chmod 0644 "$STATE_FILE"
+
+    echo ""
+    echo "[!] New kernel installed: $latest (currently running: $running)"
+    read -r -p "Reboot now to boot into $latest? [y/N]: " ans
+    if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+        echo "[*] Rebooting..."
+        systemctl reboot
+    else
+        echo "[*] Reboot skipped. You will be prompted to clean old kernels after booting into $latest."
+    fi
+}
+
+cmd_check() {
+    [[ -f "$STATE_FILE" ]] || return 0
+
+    mapfile -t kernels < <(get_installed_kernels)
+    if (( ${#kernels[@]} < 2 )); then
+        return 0
+    fi
+
+    # shellcheck disable=SC1090
+    source "$STATE_FILE"
+    local running
+    running="$(uname -r)"
+
+    if [[ -z "${TARGET_KERNEL:-}" ]]; then
+        return 0
+    fi
+
+    if [[ "$running" != "$TARGET_KERNEL" ]]; then
+        echo "[kernel-cleaner] Pending kernel: $TARGET_KERNEL (currently running: $running). Reboot into $TARGET_KERNEL to clean old kernels."
+        return 0
+    fi
+
+    echo ""
+    echo "[kernel-cleaner] Booted into new kernel: $running"
+    echo "[kernel-cleaner] Installed kernels (${#kernels[@]}): ${kernels[*]}"
+    read -r -p "Set $running as default and remove old kernel(s)? [y/N]: " ans
+    if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+        sudo "$SELF_BIN" cleanup
+    else
+        echo "[kernel-cleaner] Skipped. Run 'kernel-cleaner cleanup' whenever you are ready."
+    fi
+}
+
+cmd_cleanup() {
+    require_root cleanup
+
+    mapfile -t kernels < <(get_installed_kernels)
+    if (( ${#kernels[@]} < 2 )); then
+        echo "[+] Only ${#kernels[@]} kernel installed. Nothing to remove."
+        rm -f "$STATE_FILE"
+        return 0
+    fi
+
+    local running vmlinuz
+    running="$(uname -r)"
+
+    if [[ -f "$STATE_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$STATE_FILE"
+        if [[ -n "${TARGET_KERNEL:-}" && "$running" != "$TARGET_KERNEL" ]]; then
+            echo "[!] Safety stop: running kernel ($running) does not match target ($TARGET_KERNEL)." >&2
+            exit 1
+        fi
+    fi
+
+    vmlinuz="/boot/vmlinuz-${running}"
+    if [[ -f "$vmlinuz" ]]; then
+        echo "[*] Ensuring default kernel is set to: $running"
+        grubby --set-default="$vmlinuz"
+    fi
+
+    local -a pkgs_to_remove=()
+    for k in "${kernels[@]}"; do
+        # Safety guards: never remove running kernel or anything matching rescue
+        if [[ -z "$k" || "$k" == "$running" || "$k" == *rescue* ]]; then
+            continue
+        fi
+        while IFS= read -r pkg; do
+            [[ -n "$pkg" ]] && pkgs_to_remove+=("$pkg")
+        done < <(rpm -qa "kernel*-${k}" 2>/dev/null)
+    done
+
+    if (( ${#pkgs_to_remove[@]} == 0 )); then
+        echo "[+] No old kernel packages found to remove."
+        rm -f "$STATE_FILE"
+        return 0
+    fi
+
+    echo "[*] Removing old kernel packages:"
+    printf '    %s\n' "${pkgs_to_remove[@]}"
+    dnf remove -y "${pkgs_to_remove[@]}"
+
+    rm -f "$STATE_FILE"
+    echo "[+] Cleanup complete. Active kernel: $running"
+}
+
+cmd_ui() {
+    # Never run Quickshell as root (Wayland socket belongs to user)
+    if [[ "$EUID" -eq 0 ]]; then
+        echo "[!] 'kernel-cleaner ui' must be run as your normal user, not root." >&2
+        exit 1
+    fi
+
+    mapfile -t kernels < <(get_installed_kernels)
+    if (( ${#kernels[@]} < 2 )); then
+        return 0
+    fi
+
+    local running latest mode old_list=""
+    running="$(uname -r)"
+    latest="${kernels[-1]}"
+
+    if [[ "$running" == "$latest" ]]; then
+        mode="cleanup"
+        for k in "${kernels[@]}"; do
+            if [[ -n "$k" && "$k" != "$running" && "$k" != *rescue* ]]; then
+                old_list+="${old_list:+, }${k}"
+            fi
+        done
+        [[ -z "$old_list" ]] && return 0
+    else
+        mode="reboot"
+    fi
+
+    if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]] && command -v quickshell >/dev/null 2>&1 && [[ -f "$POPUP_QML" ]]; then
+        KC_MODE="$mode" \
+        KC_RUNNING="$running" \
+        KC_TARGET="$latest" \
+        KC_OLD_KERNELS="$old_list" \
+        quickshell -n -p "$POPUP_QML"
+    else
+        cmd_check
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: kernel-cleaner <command>
+
+Commands:
+  update    Run 'dnf upgrade', set new kernel default if >=2 kernels, prompt to reboot
+  ui        Show centered Quickshell popup if >=2 kernels need reboot or cleanup
+  check     Terminal prompt to clean old kernels if booted into pending new kernel
+  cleanup   Set running kernel as default and remove old kernel packages
+  status    Show running, default, and installed kernels
+EOF
+}
+
+case "${1:-status}" in
+    update)
+        shift
+        cmd_update "$@"
+        ;;
+    ui)
+        cmd_ui
+        ;;
+    check)
+        cmd_check
+        ;;
+    cleanup)
+        cmd_cleanup
+        ;;
+    status)
+        cmd_status
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+esac

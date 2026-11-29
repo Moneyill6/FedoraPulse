@@ -1,0 +1,10 @@
+[Unit]
+Description=Show Kernel Cleaner Quickshell popup when >=2 kernels exist
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kernel-cleaner ui
+
+[Install]
+WantedBy=graphical-session.target

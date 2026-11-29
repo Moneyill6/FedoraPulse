@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+POPUP_QML="/usr/local/share/disk-pulse/popup.qml"
+ROOT_HELPER="/usr/local/bin/disk-pulse-root"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/disk-pulse"
+SNOOZE_FILE="${STATE_DIR}/snooze_until"
+
+THRESHOLD_MB=2048      # Trigger popup if reclaimable >= 2048 MB
+LOW_FREE_PCT=15        # Or if / free space < 15%
+CRITICAL_FREE_PCT=10   # Bypass snooze if / free space < 10%
+SNOOZE_DAYS=3
+
+# Fast size in MB for a directory (returns 0 if missing)
+dir_mb() {
+    local path="$1"
+    [[ -d "$path" ]] || { echo 0; return 0; }
+    du -sm "$path" 2>/dev/null | awk '{s=int($1)} END {print s+0}'
+}
+
+# Age-filtered size in MB (files older than 7 days)
+aged_dir_mb() {
+    local path="$1"
+    [[ -d "$path" ]] || { echo 0; return 0; }
+    local kb
+    kb=$(find "$path" -type f -mtime +7 -printf '%k\n' 2>/dev/null | awk '{s+=$1} END {print int(s+0)}')
+    echo $(( kb / 1024 ))
+}
+
+journal_mb() {
+    command -v journalctl >/dev/null 2>&1 || { echo 0; return 0; }
+    local out
+    out=$(journalctl --disk-usage 2>/dev/null || true)
+    # Parse e.g. "Archived and active journals take up 412.0M in the file system."
+    echo "$out" | awk '{
+        for (i=1; i<=NF; i++) {
+            if ($i ~ /^[0-9.]+[KMGT]$/) {
+                val = substr($i, 1, length($i)-1) + 0
+                unit = substr($i, length($i), 1)
+                if (unit == "G") val *= 1024
+                else if (unit == "K") val /= 1024
+                else if (unit == "T") val *= 1048576
+                print int(val)
+                exit
+            }
+        }
+        print 0
+    }'
+}
+
+root_free_pct() {
+    local used_pct
+    used_pct=$(df -P / | awk 'NR==2 {gsub(/%/,"",$5); print int($5)}')
+    echo $(( 100 - used_pct ))
+}
+
+scan_all() {
+    DNF_MB=$(( $(dir_mb /var/cache/libdnf5) + $(dir_mb /var/cache/dnf) ))
+    JOURNAL_MB=$(journal_mb)
+    THUMB_MB=$(aged_dir_mb "$HOME/.cache/thumbnails")
+    DEV_MB=$(( $(aged_dir_mb "$HOME/.cache/pip") + $(aged_dir_mb "$HOME/.npm/_cacache") ))
+    TRASH_MB=$(aged_dir_mb "$HOME/.local/share/Trash/files")
+    FLATPAK_MB=0
+    if command -v flatpak >/dev/null 2>&1; then
+        # Fast check: count unused refs without network
+        local unused
+        unused=$(flatpak uninstall --unused --noninteractive --assumeno 2>/dev/null | grep -cE '^\s*[0-9]+\.' || true)
+        if (( unused > 0 )); then
+            FLATPAK_MB=$(( unused * 150 ))
+        fi
+    fi
+    TOTAL_MB=$(( DNF_MB + JOURNAL_MB + THUMB_MB + DEV_MB + TRASH_MB + FLATPAK_MB ))
+    FREE_PCT=$(root_free_pct)
+}
+
+is_snoozed() {
+    (( FREE_PCT < CRITICAL_FREE_PCT )) && return 1
+    [[ -f "$SNOOZE_FILE" ]] || return 1
+    local until now
+    until=$(cat "$SNOOZE_FILE" 2>/dev/null || echo 0)
+    now=$(date +%s)
+    (( now < until ))
+}
+
+cmd_snooze() {
+    mkdir -p "$STATE_DIR"
+    local until=$(( $(date +%s) + SNOOZE_DAYS * 86400 ))
+    echo "$until" > "$SNOOZE_FILE"
+    echo "[+] Snoozed for ${SNOOZE_DAYS} days."
+}
+
+cmd_status() {
+    scan_all
+    echo "Root (/) free : ${FREE_PCT}% (warn < ${LOW_FREE_PCT}%)"
+    echo "Reclaimable   : ${TOTAL_MB} MB (threshold: ${THRESHOLD_MB} MB)"
+    echo "  dnf         : ${DNF_MB} MB"
+    echo "  journal     : ${JOURNAL_MB} MB"
+    echo "  thumbnails  : ${THUMB_MB} MB (>7d)"
+    echo "  devcache    : ${DEV_MB} MB (>7d)"
+    echo "  trash       : ${TRASH_MB} MB (>7d)"
+    echo "  flatpak     : ${FLATPAK_MB} MB (est. unused)"
+    if is_snoozed; then
+        echo "Snooze        : active"
+    else
+        echo "Snooze        : none"
+    fi
+}
+
+cmd_clean() {
+    local cats=""
+    for arg in "$@"; do
+        case "$arg" in
+            --cats=*) cats="${arg#--cats=}" ;;
+        esac
+    done
+    [[ -z "$cats" ]] && cats="dnf,journal,thumbnails,devcache,trash,flatpak"
+
+    scan_all
+    local before_mb="$TOTAL_MB"
+    local -a root_flags=()
+
+    IFS=',' read -ra list <<< "$cats"
+    for c in "${list[@]}"; do
+        case "$c" in
+            dnf) root_flags+=("--dnf") ;;
+            journal) root_flags+=("--journal") ;;
+            thumbnails)
+                [[ -d "$HOME/.cache/thumbnails" ]] && find "$HOME/.cache/thumbnails" -type f -mtime +7 -delete 2>/dev/null || true
+                ;;
+            devcache)
+                [[ -d "$HOME/.cache/pip" ]] && find "$HOME/.cache/pip" -type f -mtime +7 -delete 2>/dev/null || true
+                [[ -d "$HOME/.npm/_cacache" ]] && find "$HOME/.npm/_cacache" -type f -mtime +7 -delete 2>/dev/null || true
+                ;;
+            trash)
+                [[ -d "$HOME/.local/share/Trash/files" ]] && find "$HOME/.local/share/Trash/files" -type f -mtime +7 -delete 2>/dev/null || true
+                [[ -d "$HOME/.local/share/Trash/info" ]] && find "$HOME/.local/share/Trash/info" -type f -mtime +7 -delete 2>/dev/null || true
+                ;;
+            flatpak)
+                if command -v flatpak >/dev/null 2>&1; then
+                    flatpak uninstall --unused -y 2>/dev/null || true
+                fi
+                ;;
+        esac
+    done
+
+    if (( ${#root_flags[@]} > 0 )); then
+        sudo "$ROOT_HELPER" "${root_flags[@]}"
+    fi
+
+    rm -f "$SNOOZE_FILE"
+    scan_all
+    local freed=$(( before_mb - TOTAL_MB ))
+    (( freed < 0 )) && freed=0
+    echo "Freed ~${freed} MB (remaining: ${TOTAL_MB} MB, / free: ${FREE_PCT}%)"
+}
+
+cmd_ui() {
+    if [[ "$EUID" -eq 0 ]]; then
+        echo "[!] Run 'disk-pulse ui' as your normal user, not root." >&2
+        exit 1
+    fi
+
+    local force=0
+    [[ "${1:-}" == "--force" ]] && force=1
+
+    scan_all
+
+    if (( force == 0 )); then
+        if is_snoozed; then
+            return 0
+        fi
+        if (( TOTAL_MB < THRESHOLD_MB && FREE_PCT >= LOW_FREE_PCT )); then
+            return 0
+        fi
+    fi
+
+    if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]] && command -v quickshell >/dev/null 2>&1 && [[ -f "$POPUP_QML" ]]; then
+        DP_FREE_PCT="$FREE_PCT" \
+        DP_TOTAL_MB="$TOTAL_MB" \
+        DP_DNF_MB="$DNF_MB" \
+        DP_JOURNAL_MB="$JOURNAL_MB" \
+        DP_THUMB_MB="$THUMB_MB" \
+        DP_DEV_MB="$DEV_MB" \
+        DP_TRASH_MB="$TRASH_MB" \
+        DP_FLATPAK_MB="$FLATPAK_MB" \
+        quickshell -n -p "$POPUP_QML"
+    else
+        cmd_status
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: disk-pulse <command>
+
+Commands:
+  status            Show / free space and safe reclaimable cache sizes
+  ui [--force]      Show Quickshell popup if over threshold (or --force to preview)
+  clean [--cats=a,b] Clean selected categories (dnf,journal,thumbnails,devcache,trash,flatpak)
+  snooze            Snooze popup for ${SNOOZE_DAYS} days
+EOF
+}
+
+case "${1:-status}" in
+    status) cmd_status ;;
+    ui) shift; cmd_ui "$@" ;;
+    clean) shift; cmd_clean "$@" ;;
+    snooze) cmd_snooze ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 1 ;;
+esac

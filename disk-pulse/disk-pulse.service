@@ -1,0 +1,10 @@
+[Unit]
+Description=Disk Pulse battery-friendly cache check
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+ExecStart=/usr/local/bin/disk-pulse ui

@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch /usr/lib/modules for new kernel installations
+
+[Path]
+PathChanged=/usr/lib/modules
+
+[Install]
+WantedBy=graphical-session.target
